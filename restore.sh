@@ -103,15 +103,62 @@ else
     fi
 fi
 
-# Set up temporary working directory for reassembly & extraction
-TMP_DIR=$(mktemp -d "/tmp/restore_${UUID}_XXXXXX" 2>/dev/null || mktemp -d)
-TEMP_ZIP="$TMP_DIR/backup.zip"
+# Helper: return available 1K-blocks on a path (POSIX df -Pk)
+get_avail_kb() {
+    df -Pk "$1" 2>/dev/null | tail -n 1 | awk '{print $4}'
+}
+
+# Set up small metadata temp dir (for session key & error logs)
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restore_${UUID}_XXXXXX" 2>/dev/null || mktemp -d)
 TEMP_KEY="$TMP_DIR/session.key"
+ERR_LOG="$TMP_DIR/error.log"
+ZIP_TMP_DIR=""
+CREATED_OUTPUT_DIR=false
+RESTORE_SUCCEEDED=false
 
 cleanup() {
     rm -rf "$TMP_DIR"
+    if [ -n "$ZIP_TMP_DIR" ] && [ -d "$ZIP_TMP_DIR" ]; then
+        rm -rf "$ZIP_TMP_DIR"
+    fi
+    if [ "$CREATED_OUTPUT_DIR" = true ] && [ "$RESTORE_SUCCEEDED" != true ] && [ -d "$OUTPUT_DIR" ]; then
+        rmdir "$OUTPUT_DIR" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT INT TERM
+
+# Choose staging location for reassembled zip archive:
+# Prefer TMP_DIR only if it has enough free space (backup size + 10% + 64MB buffer),
+# otherwise fall back to destination filesystem (handles small tmpfs /tmp on Linux).
+BACKUP_KB=$(du -sk "$BACKUP_FOLDER" 2>/dev/null | awk '{print $1}')
+TMP_AVAIL_KB=$(get_avail_kb "$TMP_DIR")
+
+if [[ "$BACKUP_KB" =~ ^[0-9]+$ ]] && [[ "$TMP_AVAIL_KB" =~ ^[0-9]+$ ]]; then
+    REQUIRED_KB=$((BACKUP_KB + BACKUP_KB / 10 + 65536))
+    if [ "$TMP_AVAIL_KB" -ge "$REQUIRED_KB" ]; then
+        ZIP_TMP_DIR="$TMP_DIR"
+    fi
+elif [[ ! "$BACKUP_KB" =~ ^[0-9]+$ ]] || [[ ! "$TMP_AVAIL_KB" =~ ^[0-9]+$ ]]; then
+    ZIP_TMP_DIR="$TMP_DIR"
+fi
+
+if [ -z "$ZIP_TMP_DIR" ]; then
+    if [ ! -d "$OUTPUT_DIR" ]; then
+        mkdir -p "$OUTPUT_DIR"
+        CREATED_OUTPUT_DIR=true
+    fi
+    ZIP_TMP_DIR=$(mktemp -d "$OUTPUT_DIR/.restore_tmp_${UUID}_XXXXXX")
+    echo "[INFO] Temporary directory '${TMPDIR:-/tmp}' lacks sufficient free space for this backup. Staging archive in destination folder instead..."
+fi
+
+TEMP_ZIP="$ZIP_TMP_DIR/backup.zip"
+
+# Verify destination filesystem can at least hold the staging archive
+DEST_AVAIL_KB=$(get_avail_kb "$ZIP_TMP_DIR")
+if [[ "$BACKUP_KB" =~ ^[0-9]+$ ]] && [[ "$DEST_AVAIL_KB" =~ ^[0-9]+$ ]] && [ "$DEST_AVAIL_KB" -lt "$BACKUP_KB" ]; then
+    echo "[ERROR] Insufficient free space at '$ZIP_TMP_DIR' (need at least ~${BACKUP_KB} KB, available: ${DEST_AVAIL_KB} KB)."
+    exit 1
+fi
 
 echo "[INFO] Starting restoration for pendrive '$UUID'..."
 echo "[INFO] Source backup: $BACKUP_FOLDER"
@@ -119,29 +166,33 @@ echo "[INFO] Target output: $OUTPUT_DIR"
 
 if [ "$IS_ENCRYPTED" = true ]; then
     echo "[INFO] Backup is encrypted. Decrypting session key using '$PRIVATE_KEY'..."
-    if ! openssl smime -decrypt -inkey "$PRIVATE_KEY" -in "$BACKUP_FOLDER/key.enc" -out "$TEMP_KEY" 2>/dev/null; then
+    if ! openssl smime -decrypt -inkey "$PRIVATE_KEY" -in "$BACKUP_FOLDER/key.enc" -out "$TEMP_KEY" 2>"$ERR_LOG"; then
         echo "[ERROR] Failed to decrypt session key. Please verify your private key is correct."
+        [ -s "$ERR_LOG" ] && sed 's/^/[ERROR] /' "$ERR_LOG"
         exit 1
     fi
     
     echo "[INFO] Reassembling and decrypting backup parts..."
-    if ! cat "$BACKUP_FOLDER"/part-* | openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass file:"$TEMP_KEY" > "$TEMP_ZIP" 2>/dev/null; then
+    if ! cat "$BACKUP_FOLDER"/part-* | openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass file:"$TEMP_KEY" > "$TEMP_ZIP" 2>"$ERR_LOG"; then
         echo "[ERROR] Decryption or reassembly of backup parts failed."
+        [ -s "$ERR_LOG" ] && sed 's/^/[ERROR] /' "$ERR_LOG"
         exit 1
     fi
     rm -f "$TEMP_KEY"
 else
     echo "[INFO] Backup is unencrypted. Reassembling backup parts..."
-    if ! cat "$BACKUP_FOLDER"/part-* > "$TEMP_ZIP"; then
+    if ! cat "$BACKUP_FOLDER"/part-* > "$TEMP_ZIP" 2>"$ERR_LOG"; then
         echo "[ERROR] Failed to reassemble backup parts."
+        [ -s "$ERR_LOG" ] && sed 's/^/[ERROR] /' "$ERR_LOG"
         exit 1
     fi
 fi
 
 # Verify archive integrity
 echo "[INFO] Verifying archive integrity..."
-if ! unzip -tq "$TEMP_ZIP" >/dev/null 2>&1; then
+if ! unzip -tq "$TEMP_ZIP" >"$ERR_LOG" 2>&1; then
     echo "[ERROR] Restored archive failed integrity test. The backup may be corrupted or incomplete."
+    [ -s "$ERR_LOG" ] && tail -n 10 "$ERR_LOG" | sed 's/^/[ERROR] /'
     exit 1
 fi
 
@@ -152,6 +203,11 @@ if ! unzip -q -o "$TEMP_ZIP" -d "$OUTPUT_DIR"; then
     echo "[ERROR] Failed while unzipping files into '$OUTPUT_DIR'."
     exit 1
 fi
+
+# Remove temporary archive right away before counting extracted files
+rm -rf "$ZIP_TMP_DIR"
+ZIP_TMP_DIR=""
+RESTORE_SUCCEEDED=true
 
 FILE_COUNT=$(find "$OUTPUT_DIR" -type f | wc -l | tr -d ' ')
 DIR_COUNT=$(find "$OUTPUT_DIR" -type d | wc -l | tr -d ' ')
